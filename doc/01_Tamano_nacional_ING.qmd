@@ -1,0 +1,379 @@
+---
+title: "Sample Size Determination for the Household Budget Survey (HBS)"
+author: 
+  - Andrés Gutiérrez
+  - Stalyn Guerrero
+date: "2026-01-19"
+format:
+  pdf:
+    documentclass: article
+    fontsize: 11pt
+    geometry: margin=1in
+    toc: false
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+library(printr)
+```
+
+# Introduction
+
+This document presents the sample size calculation for the Household Budget
+Survey (HBS), using empirical information derived from direct estimates under a
+complex sampling design.
+
+The procedure follows a standard methodological sequence used in official
+statistics:
+
+1. Definition of the complex sampling design.
+2. Direct estimation of mean per capita consumption.
+3. Precision diagnostics (standard error, confidence interval, DEFF).
+4. Derivation of the intraclass correlation coefficient (ICC).
+5. Sample size calculation under a two-stage household sampling design.
+
+
+
+## Mathematical formulation of the sample size calculation
+
+### Notation
+
+Let $y$ denote the target variable (e.g., per capita consumption at the household level).
+
+* $N$: population size of final sampling units (households).
+* $M$: total number of PSUs (clusters) in the frame.
+* $m$: average number of households per PSU in the sample (cluster size).
+* $\mu = E(y)$: population mean (or planning approximation).
+* $\sigma^2 = Var(y)$, $\sigma$: population variance/standard deviation (or proxy).
+* $\hat{\mu}$: estimator of the mean.
+* $\alpha$: significance level; $\text{conf} = 1 - \alpha$.
+* $z_{1-\alpha/2}$: standard normal quantile (e.g., 1.96 for 95%).
+* $\delta$: target relative precision (RME / maximum relative error).
+* $\rho$: intraclass correlation coefficient (ICC) within PSUs.
+* $\text{DEFF}$: design effect for the mean estimator.
+
+
+
+# Environment setup
+
+```{r}
+rm(list = ls(all.names = TRUE))
+gc()
+
+options(
+scipen = 999,
+digits = 4,
+stringsAsFactors = FALSE
+)
+
+```
+
+# Libraries
+
+```{r}
+library(dplyr)
+library(data.table)
+library(stringr)
+
+library(survey)
+library(srvyr)
+library(samplesize4surveys)
+
+library(openxlsx)
+
+```
+
+# Input data
+
+The dataset corresponds to households, with one row per household.
+
+```{r}
+set_data <- openxlsx::read.xlsx(
+"../data/HBS_HH_Expenses_Updated2026.xlsx"
+)
+
+glimpse(set_data)
+
+```
+
+# Sampling design definition
+
+##  Design specification
+
+The sampling design corresponds to a **stratified cluster design**:
+
+* Primary Sampling Unit (PSU): `Cluster`
+* Sampling stratum: `Stratum`
+* Final household weight: `final_weight`
+
+To handle strata with a single PSU, the conservative option
+`survey.lonely.psu = "adjust"` is adopted.
+
+```{r}
+options(survey.lonely.psu = "adjust")
+
+design_srvyr <- set_data %>%
+mutate(area = substr(Stratum, 2, 2)) %>%
+as_survey_design(
+ids     = Cluster,
+strata  = Stratum,
+weights = final_weight,
+nest    = TRUE
+) %>%
+mutate(
+consumo_pc = Total_Expenses / hh_size
+)
+
+summary(design_srvyr)
+```
+
+The effective number of PSUs in the sample is:
+
+```{r}
+n_distinct(paste0(set_data$Stratum, "_", set_data$Cluster))
+```
+
+
+# Direct estimation of mean per capita consumption
+
+## Estimator and precision measures
+
+The population mean estimator is given by:
+
+$$
+\hat{\mu} = \frac{\sum_{i \in s} w_i y_i}{\sum_{i \in s} w_i}
+$$
+
+where $y_i$ is the per capita consumption of household $i$ and $w_i$ is its
+sampling weight.
+
+The confidence interval at level $1-\alpha$ is defined as:
+
+$$
+CI_{1-\alpha}(\mu) = \hat{\mu} \pm z_{1-\alpha/2} SE(\hat{\mu})
+$$
+
+The standard error is denoted as:
+
+$$
+SE(\hat{\mu}) = \sqrt{Var(\hat{\mu})}
+$$
+
+In practice, $Var(\hat{\mu})$ is estimated using Taylor linearization (or
+replication methods), as implemented in `survey`.
+
+```{r}
+media_nacional <- design_srvyr %>%
+summarise(
+consumo_pc_mean = survey_mean(
+consumo_pc,
+vartype = c("se", "ci"),
+deff = TRUE
+),
+consumo_pc_sd = survey_sd(
+consumo_pc,
+vartype = "se",
+deff = TRUE
+)
+)
+```
+media_nacional
+
+In terms of the coefficient of variation of the estimator:
+
+$$
+CV(\hat{\mu}) = \frac{SE(\hat{\mu})}{\hat{\mu}}
+\quad\Rightarrow\quad
+\delta = z_{1-\alpha/2} , CV(\hat{\mu})
+$$
+
+
+
+# Relative precision and design effect
+
+## Relative error of the estimator
+
+Relative precision (RME) is defined as:
+
+$$
+\delta = \frac{z_{1-\alpha/2} \times SE(\hat{\mu})}{\hat{\mu}}
+$$
+
+```{r}
+delta <- 1.96 *
+media_nacional$consumo_pc_mean_se /
+media_nacional$consumo_pc_mean
+
+delta
+```
+
+
+## Design effect (DEFF)
+
+The design effect is defined as the ratio between the variance of the estimator
+under the complex sampling design and the variance under simple random sampling
+(SRS) with the same sample size:
+
+$$
+\text{DEFF} =
+\frac{Var(\hat{\mu})*{\text{complex design}}}
+{Var(\hat{\mu})*{\text{SRS}}}
+$$
+
+```{r}
+DEFF <- media_nacional$consumo_pc_mean_deff
+DEFF
+```
+
+
+# Intraclass correlation (ICC)
+
+## Average cluster size
+
+```{r}
+m_bar <- set_data %>%
+group_by(Cluster) %>%
+tally() %>%
+pull(n) %>%
+mean()
+
+m_bar
+```
+
+## DEFF–ICC relationship
+
+Under cluster sampling with average cluster size $m$, the design effect can be
+approximated by:
+
+$$
+\text{DEFF} \approx 1 + (m - 1)\rho
+$$
+
+from which the intraclass correlation coefficient (ICC) is obtained as:
+
+$$
+\rho \approx \frac{\text{DEFF} - 1}{m - 1}
+$$
+
+```{r}
+ICC <- (DEFF - 1) / (m_bar - 1)
+ICC
+```
+
+
+#  Sample size: general formulation
+
+##  Sample size under SRS
+
+For relative error $\delta$:
+
+$$
+n_0 = \left(
+\frac{z_{1-\alpha/2} \sigma}{\delta \mu}
+\right)^2
+$$
+
+With finite population correction (FPC):
+
+$$
+n = \frac{N n_0}{N + n_0 - 1}
+$$
+
+##  Incorporation of the design effect
+
+$$
+n^* = \text{DEFF} \times n
+$$
+
+
+
+#  Sample size under a two-stage household design
+
+In a design with $m$ households per PSU:
+
+$$
+n_{\text{PSU}} \approx \left\lceil \frac{n^*}{m} \right\rceil
+$$
+
+
+#  Sample size under the observed design
+
+```{r}
+n_actual <- ss4HHSm(
+N     = 400000,   # total number of households
+M     = 5000,     # total number of PSUs
+rho   = ICC,
+mu    = as.numeric(media_nacional$consumo_pc_mean),
+sigma = as.numeric(media_nacional$consumo_pc_sd),
+delta = delta,
+conf  = 0.95,
+m     = m_bar
+)
+
+n_actual
+```
+
+
+#  Sensitivity to cluster size
+
+```{r}
+n_actual2 <- ss4HHSm(
+N     = 400000,
+M     = 5000,
+rho   = ICC,
+mu    = as.numeric(media_nacional$consumo_pc_mean),
+sigma = as.numeric(media_nacional$consumo_pc_sd),
+delta = delta,
+conf  = 0.95,
+m     = 10:20
+)
+
+n_actual2
+```
+
+
+#  Alternative scenario: confidence interval width
+
+If the **total width** $A$ of the confidence interval for the mean is fixed
+(from the lower to the upper bound), the implied standard error is given by:
+
+$$
+SE(\hat{\mu}) = \frac{A}{2 z_{1-\alpha/2}},
+\quad
+\delta = \frac{z_{1-\alpha/2} SE(\hat{\mu})}{\hat{\mu}}
+$$
+
+```{r}
+amplitud <- 1000
+
+eegasto <- amplitud / (2 * 1.96)
+
+delta_alt <- 1.96 * eegasto / media_nacional$consumo_pc_mean
+
+delta_alt
+
+n_nuevo <- ss4HHSm(
+N     = 400000,
+M     = 5000,
+rho   = ICC,
+mu    = as.numeric(media_nacional$consumo_pc_mean),
+sigma = as.numeric(media_nacional$consumo_pc_sd),
+delta = delta_alt,
+conf  = 0.95,
+m     = 10:20
+)
+
+n_nuevo
+
+```
+
